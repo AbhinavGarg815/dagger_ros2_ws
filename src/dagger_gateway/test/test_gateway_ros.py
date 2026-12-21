@@ -461,9 +461,19 @@ async def scenes(rover):
     await scene_stop(rover)
 
 
+TEST_FILES = {"last_fix_file": "/tmp/dagger_test_last_fix.json", "home_file": "/tmp/dagger_test_home.json",
+              "origin_file": "/tmp/dagger_test_origin.json"}
+
+
 def main():
+    # The test gateway keeps its places in /tmp, never the rover's own files: it plays a fake GPS fix
+    # (28.5, 77.2), which once went into the rover's ~/dagger_last_fix.json (2026-12-21).
+    for f in TEST_FILES.values():
+        if os.path.exists(f):
+            os.remove(f)
+    files = " ".join(f"-p {k}:={v}" for k, v in TEST_FILES.items())
     gw = subprocess.Popen(["bash", "-lc", f"{SRC} && exec ros2 run dagger_gateway gateway "
-                           f"--ros-args -p port:={PORT} -p startup_grace_s:=4.0"],
+                           f"--ros-args -p port:={PORT} -p startup_grace_s:=4.0 {files}"],
                           stdout=open(LOG, "w"), stderr=subprocess.STDOUT, preexec_fn=os.setsid)
     rclpy.init()
     rover = FakeRover()
