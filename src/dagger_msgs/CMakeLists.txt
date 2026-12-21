@@ -23,6 +23,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/BaseSite.msg"
   "msg/BaseSiteList.msg"
   "srv/MapName.srv"
+  "srv/PlaceDrive.srv"
   DEPENDENCIES std_msgs geometry_msgs
 )
 

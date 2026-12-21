@@ -339,6 +339,19 @@ def test_go_to_a_place_is_straight_through_what_was_seen_else_back_along_the_tra
     assert way_to([], (0.0, 0.0), (3.0, 3.0), lambda x, y: False) == [(3.0, 3.0)], "no trail: just the place"
 
 
+def test_a_place_not_seen_yet_is_driven_to_straight_and_a_seen_one_the_seen_way():
+    """Owner, 2026-12-19: Go to a place takes spots the rover has not seen (no NOT_SEEN)."""
+    from dagger_gateway.routes import way_to_place
+    been = [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (20.0, 10.0)]
+
+    def seen(x, y):                        # an L-shaped corridor, as driven
+        return (-1.0 <= y <= 1.0 and -1.0 <= x <= 21.0) or (19.0 <= x <= 21.0 and -1.0 <= y <= 11.0)
+    assert way_to_place(been, (20.0, 10.0), (40.0, 40.0), seen) == [(40.0, 40.0)], \
+        "not seen: straight, planned from the live scan as it goes"
+    path = way_to_place(been, (20.0, 10.0), (5.0, 0.0), seen)
+    assert path[-1] == (5.0, 0.0) and len(path) >= 2, "seen: back round the corner it came by"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

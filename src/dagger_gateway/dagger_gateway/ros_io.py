@@ -31,7 +31,7 @@ from dagger_msgs.msg import BaseSiteList, BaseStatus, MapList, MappingStatus, Ma
 from std_srvs.srv import Trigger
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from geographic_msgs.msg import GeoPointStamped
-from dagger_msgs.srv import MapName
+from dagger_msgs.srv import MapName, PlaceDrive
 from sensor_msgs.msg import CompressedImage as _CompressedImage   # noqa: F401 -- the raw video's type
 
 from .base import rtk_of
@@ -177,6 +177,9 @@ class RosIO(Node):
         # Told to drive this long without moving: the mission pauses and says why (motion_watch)
         p("not_moving_s", 5.0)
         p("origin_file", "~/dagger_origin.json")
+        # Where the rover last had GPS good enough to drive on, kept across restarts: where the app
+        # shows the satellite photo when the operator puts the rover on it (owner, 2026-12-19)
+        p("last_fix_file", "~/dagger_last_fix.json")
         p("record_point_spacing_m", 2.0)
         # each Nav2 goal within this of the rover (global costmap: 40 m rolling window)
         p("route_window_m", 15.0)
@@ -265,6 +268,8 @@ class RosIO(Node):
             # The RTK base (Step R1), through dagger_bringup/base_station: same calling pattern.
             ("survey_base", Trigger, "/base/survey"), ("use_base_site", MapName, "/base/use_site"),
             ("save_base_site", MapName, "/base/save_site"), ("delete_base_site", MapName, "/base/delete_site"))}
+        # The operator's arrow on the satellite photo (PlaceOnEarth, owner 2026-12-19)
+        self.place_cli = self.create_client(PlaceDrive, "/maps/place_drive")
         self.base_status = None            # dagger_msgs/BaseStatus, latched
         self.base_sites = None             # dagger_msgs/BaseSiteList, latched
         self.on_base_sites = None          # set by the gateway: called (rclpy thread) on a new list
@@ -616,6 +621,26 @@ class RosIO(Node):
                 done(None)
         req = Trigger.Request() if trigger else MapName.Request(name=name)
         cli.call_async(req).add_done_callback(answered)
+
+    def place_drive(self, lat, lon, yaw_enu, x, y, yaw, done):
+        """The map manager's /maps/place_drive: the map of this drive tied to the Earth from the
+        operator's arrow; then done((ok, error)), or done(None) when it is not running or did not
+        answer. Moves nothing. `done` is called in the rclpy thread."""
+        if not self.place_cli.service_is_ready():
+            self.get_logger().error("place_on_earth: the map manager is not running")
+            done(None)
+            return
+
+        def answered(f):
+            try:
+                r = f.result()
+                done((bool(r.ok), r.error))
+            except Exception as e:  # noqa: BLE001
+                self.get_logger().error(f"place_on_earth: {e!r}")
+                done(None)
+        req = PlaceDrive.Request(latitude=float(lat), longitude=float(lon), yaw_enu=float(yaw_enu),
+                                 x=float(x), y=float(y), yaw=float(yaw))
+        self.place_cli.call_async(req).add_done_callback(answered)
 
     def costmap_fix(self, x, y, frame="map"):
         """A goal (x, y) in `frame` (map, or odom for map missions) against the global costmap: ('ok', x, y) when

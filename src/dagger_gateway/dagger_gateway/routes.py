@@ -123,6 +123,16 @@ def home_path(trail, here, dist=distance_m):
 WAY_LOOK_AHEAD = 40     # Go to a place: how many trail points ahead a straight cut is looked for
 
 
+def way_to_place(been, here, target, seen, step_m=0.5):
+    """Go to a place on a map, seen or not (owner, 2026-12-19): a target where the rover has not been
+    is driven to straight -- Nav2 plans it from the live scan (the global costmap keeps no map and
+    takes unknown as free) and plans again every second as the rover sees more; a target it has
+    seen, the way through what it has seen (way_to)."""
+    if not seen(*target):
+        return [tuple(target)]
+    return way_to(been, here, target, seen, step_m)
+
+
 def way_to(been, here, target, seen, step_m=0.5):
     """Go to a place on a map (owner, 2026-11-17): straight to `target` when the whole line is
     where the rover has seen (seen(x, y)); else along where it has been (`been`, oldest first),

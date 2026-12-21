@@ -162,6 +162,13 @@ def test_seen_on_the_picture_is_where_it_is_not_transparent():
     assert not seen_on_picture(m, -2.0 - 1.0, 0.0), "off the picture: not seen"
 
 
+def test_a_compass_heading_as_an_enu_yaw():
+    from dagger_gateway.maps import enu_yaw
+    assert abs(enu_yaw(0.0) - math.pi / 2) < 1e-12, "north"
+    assert abs(enu_yaw(90.0)) < 1e-12, "east"
+    assert abs(enu_yaw(180.0) + math.pi / 2) < 1e-12, "south"
+
+
 def test_a_place_on_the_earth_lands_on_the_placed_map_in_use():
     # Owner, 2026-11-18: indoors on the map of this drive, tied outdoors -- the app sends lat/lon.
     from dagger_gateway.maps import place_on_map

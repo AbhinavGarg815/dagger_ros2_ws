@@ -78,16 +78,17 @@ from slam_toolbox.srv import SerializePoseGraph
 from std_srvs.srv import Trigger
 
 from dagger_msgs.msg import MapInfo, MapList, MappingStatus
-from dagger_msgs.srv import MapName
+from dagger_msgs.srv import MapName, PlaceDrive
 
 from .launches import Launches
 from .map_store import PICTURES, MapStore, grid_to_pgm, picture_from_array, save_grid
-from .map_tie import Tie, carry_fit, geo_yaml, to_latlon
+from .map_tie import Tie, carry_fit, geo_yaml, place_fit, to_latlon
 from .odom_watch import OdomWatch
 
 LIVE = "~live"                 # the map being made, as the gateway names its picture
 DRIVE = "~drive"               # the map of this drive (drive_map), as it is listed
 SERIALIZE_WAIT_S = 120.0       # a big pose graph takes a while to write
+HAND_TIE_RMS_M = 3.0           # the error claimed for a tie from the operator's arrow (the photo, a tap)
 
 
 def stamp_s(header):
@@ -138,6 +139,7 @@ class MapManager(Node):
         self.create_service(Trigger, "/maps/start_mapping", self.on_start_mapping)
         self.create_service(MapName, "/maps/save_map", self.on_save_map)
         self.create_service(Trigger, "/maps/discard_mapping", self.on_discard_mapping)
+        self.create_service(PlaceDrive, "/maps/place_drive", self.on_place_drive)
         self.serialize_cli = self.create_client(SerializePoseGraph, "/slam_toolbox/serialize_map")
 
         # The map being made: whether one is, and what has come in so far.
@@ -277,6 +279,30 @@ class MapManager(Node):
         self.drive_on, self.drive_info, self.drive_grid, self.tie = False, None, None, None
         self.remove_pictures(DRIVE)
         self.get_logger().info("the map of this drive: stopped (a saved map shown, or a map being made)")
+
+    def on_place_drive(self, req, res):
+        """The operator's arrow on the satellite photo (owner, 2026-12-19): the map of this drive tied to
+        the Earth from where the rover stands, while GPS has not tied it. Kept like a tie carried over a
+        restart (carried_fit): good GPS on the way ties it again (Tie.fit wins), quietly, and a restart
+        carries it on."""
+        if not self.drive_on:
+            res.ok, res.error = False, "not mapping"
+            return res
+        vals = (req.latitude, req.longitude, req.yaw_enu, req.x, req.y, req.yaw)
+        if (not all(math.isfinite(v) for v in vals) or (req.latitude, req.longitude) == (0.0, 0.0)
+                or abs(req.latitude) > 90.0 or abs(req.longitude) > 180.0):
+            res.ok, res.error = False, "bad place"
+            return res
+        self.carried_fit = place_fit(req.latitude, req.longitude, req.yaw_enu, (req.x, req.y, req.yaw),
+                                     HAND_TIE_RMS_M)
+        self.get_logger().info(f"the map of this drive: placed by the operator at {req.latitude:.7f}, "
+                               f"{req.longitude:.7f}, facing {(90.0 - math.degrees(req.yaw_enu)) % 360.0:.0f} deg")
+        if self.drive_grid is not None and self.drive_info is not None:
+            fit = self.tie.fit() if self.tie is not None else None
+            self.drive_info = self.info_of(DRIVE, self.drive_grid, self.drive_info.picture, fit or self.carried_fit)
+            self.publish()
+        res.ok, res.error = True, ""
+        return res
 
     def remove_pictures(self, prefix, keep=None):
         pics = os.path.join(self.store.folder, PICTURES)

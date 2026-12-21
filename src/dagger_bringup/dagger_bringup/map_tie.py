@@ -54,6 +54,18 @@ def to_latlon(fit, x, y):
     return fit["lat0"] + n / ky, fit["lon0"] + e / kx
 
 
+def place_fit(lat, lon, yaw_enu, pose, rms_m):
+    """A tie from one spot: the rover, at pose = (x, y, yaw) on the map, stands at lat/lon facing
+    yaw_enu (ENU, rad anticlockwise from east). Returns a fit dict like Tie.fit(), datum at the
+    rover; rms_m is its claimed error. The operator's arrow on the satellite photo (owner,
+    2026-12-19), and carry_fit's restart."""
+    rot = yaw_enu - pose[2]                                  # map yaw -> ENU yaw
+    c, s = math.cos(rot), math.sin(rot)
+    x, y = pose[0], pose[1]
+    return {"lat0": lat, "lon0": lon, "rot": rot, "tx": -(c * x - s * y), "ty": -(s * x + c * y),
+            "rms": rms_m, "max": rms_m, "kept": 0, "carried": True}
+
+
 def carry_fit(fit, old_pose, new_pose, extra_rms_m=0.5):
     """A tie for a NEW map from the old map's tie (owner, 2026-11-18: indoors, a restarted map of this
     drive has no GPS to tie it): the rover stood at old_pose = (x, y, yaw) on the old map and is at
@@ -61,12 +73,8 @@ def carry_fit(fit, old_pose, new_pose, extra_rms_m=0.5):
     restarted). Returns a fit dict like Tie.fit(), datum at the rover; its rms is the old one plus
     extra_rms_m (the restart's own error)."""
     lat, lon = to_latlon(fit, old_pose[0], old_pose[1])
-    rot = fit["rot"] + old_pose[2] - new_pose[2]            # map yaw -> ENU yaw, kept for the rover
-    c, s = math.cos(rot), math.sin(rot)
-    x, y = new_pose[0], new_pose[1]
     rms = float(fit.get("rms", 0.0)) + extra_rms_m
-    return {"lat0": lat, "lon0": lon, "rot": rot, "tx": -(c * x - s * y), "ty": -(s * x + c * y),
-            "rms": rms, "max": rms, "kept": 0, "carried": True}
+    return place_fit(lat, lon, fit["rot"] + old_pose[2], new_pose, rms)
 
 
 def geo_yaml(fit, made_from):

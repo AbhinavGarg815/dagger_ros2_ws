@@ -36,14 +36,14 @@ from .ros_io import RosIO
 from .route_executor import RouteExecutor
 from .rover_state import RoverCore, Settings
 from .routes import (HomeStore, MapTrail, Recorder, RouteStore, Trail, distance_m, home_path, ll_to_odom,
-                     map_to_odom, mission_waypoints, way_to,
+                     map_to_odom, mission_waypoints, way_to_place,
                      ll_to_en, odom_to_ll, odom_to_map, path_length, progress)
 from .gps_watch import DisagreeWatch, GpsWatch, RtkWatch
 from .origin import OriginKeeper, OriginStore
 from .obstacles import CELL_M as OBSTACLE_CELL_M, as_cells, occupied_near
 from .motion_watch import CAUSE_WORDS, MotionWatch, not_moving_cause
 from .base import base_pb, sites_pb
-from .maps import (DRIVE, MapPicture, from_picture, map_info, map_list_pb, mapping_pb, picture_heading,
+from .maps import (DRIVE, MapPicture, enu_yaw, from_picture, map_info, map_list_pb, mapping_pb, picture_heading,
                    place_on_map, placed_map, seen_on_picture, to_latlon, to_map, to_picture)
 from .session import ApiSocket
 from .video import VideoSocket
@@ -63,6 +63,8 @@ ROUTE_CAPABILITIES = (pb.CAPABILITY_RUN_ROUTE, pb.CAPABILITY_RECORD_ROUTE, pb.CA
 IMPORT_WAIT_S = 4.0     # ImportMission is answered within this (the app waits 5 s)
 MAP_WAIT_S = 3.0        # map commands: the map manager answers within this, or no answer
 FIRST_MOVE_M = 0.05     # moved this far from where it started: home is set there (owner, 2026-11-17)
+LAST_FIX_SAVE_S = 60.0  # the last good fix is written to its file at most this often...
+LAST_FIX_SAVE_M = 5.0   # ... and only when the rover has moved this far from the one written
 # The map manager's words for "no" -> the contract's reasons.
 MAP_ERRORS = {"unknown map": pb.REJECT_REASON_UNKNOWN_MAP, "not mapping": pb.REJECT_REASON_NOT_IN_THIS_STATE,
               "already mapping": pb.REJECT_REASON_NOT_IN_THIS_STATE, "name taken": pb.REJECT_REASON_NAME_TAKEN,
@@ -92,6 +94,8 @@ class Gateway:
                              + ((pb.CAPABILITY_MAKE_MAP,) if self.maps_on and g("make_maps_enabled") else ())
                              + ((pb.CAPABILITY_GO_TO_PLACE,) if self.routes_on else ())
                              + ((pb.CAPABILITY_DRIVE_MAP,) if self.maps_on and g("drive_map_enabled") else ())
+                             + ((pb.CAPABILITY_PLACE_ON_EARTH,)
+                                if self.routes_on and self.maps_on and g("drive_map_enabled") else ())
                              + ((pb.CAPABILITY_BASE_STATION,) if g("base_enabled") else ()))
         self.base_on = bool(g("base_enabled"))
         # The map of this drive (owner, 2026-11-17): the map in use while GPS is not good enough
@@ -119,6 +123,11 @@ class Gateway:
         self.origins = OriginStore(g("origin_file"))
         self.origin_keeper = OriginKeeper()
         self.origin_saved = self.origins.load()
+        # Where it last had GPS good enough to drive on (RoverState.last_fix, owner 2026-12-19): same file form
+        self.last_fixes = OriginStore(g("last_fix_file"))
+        kept_fix = self.last_fixes.load()
+        self.last_fix = kept_fix[:2] if kept_fix is not None else None
+        self.last_fix_saved, self.last_fix_saved_at = self.last_fix, 0.0
         # Told to drive, not moving: pause and say why (motion_watch, owner 2026-10-26)
         self.motion_watch = MotionWatch(float(g("not_moving_s")))
         # Home on a saved map (indoors, Step D2+): (map name, x, y on the map), and where the
@@ -202,6 +211,9 @@ class Gateway:
         if (kind in MAP_COMMANDS and self.maps_on) or (kind in BASE_COMMANDS and self.base_on):
             self.map_command(kind, cmd, sock)
             return None                    # answered once the map manager has done it
+        if kind == "place_on_earth" and pb.CAPABILITY_PLACE_ON_EARTH in self.capabilities:
+            self.place_on_earth(cmd, sock)
+            return None                    # answered once the map manager has placed the map
         handler = getattr(self, "on_" + kind, None) if (kind and self.routes_on) else None
         why = handler(getattr(cmd, kind)) if handler else pb.REJECT_REASON_NOT_SUPPORTED
         blocked = 0
@@ -399,14 +411,13 @@ class Gateway:
         return None
 
     def go_on_map(self, m, f, target):
-        """Go to a place on the map in use (m, found f): only where seen, the way through what was
-        seen (way_to), driven as a map mission."""
-        if not seen_on_picture(m, *target):
-            return pb.REJECT_REASON_NOT_SEEN
+        """Go to a place on the map in use (m, found f), driven as a map mission: a place seen, the way
+        through what was seen (way_to); a place not seen yet (owner, 2026-12-19: no NOT_SEEN), straight,
+        Nav2 planning it from the live scan and again as the rover sees more (way_to_place)."""
         if not self.node.armed():
             return pb.REJECT_REASON_NOT_ARMED
         been = list(self.map_trail.points) if self.map_trail is not None and self.map_trail.name == f[0] else []
-        pts = way_to(been, (f[1], f[2]), target, lambda x, y: seen_on_picture(m, x, y))
+        pts = way_to_place(been, (f[1], f[2]), target, lambda x, y: seen_on_picture(m, x, y))
         if self.route_exec.precheck(pts, pts):
             return pb.REJECT_REASON_WAYPOINT_BLOCKED, 1
         self.set_home()
@@ -437,6 +448,76 @@ class Gateway:
         self.log.info(f"I am here on '{cmd.map_name}': ({cmd.x_m:.2f}, {cmd.y_m:.2f}) on the picture"
                       + (f", facing {picture_heading(yaw):.0f} deg" if yaw is not None else ""))
         return None
+
+    def place_on_earth(self, cmd, sock):
+        """PlaceOnEarth (owner, 2026-12-19): the operator's arrow on the satellite photo when the rover
+        does not know where it is on the Earth -- no GPS good enough to drive on, so the map of this
+        drive is in use. The map manager ties that map from where the rover stands on it now; good GPS
+        later ties it again, quietly. Moves nothing. No answer when the map manager is not running."""
+        cid = cmd.command_id
+        if cid and cid in self.map_calls:
+            return                             # a resend while waiting: one answer comes
+        p = cmd.place_on_earth
+        lat, lon, heading = p.at.latitude_deg, p.at.longitude_deg, p.heading_deg
+        answered = []
+
+        def answer(why, quiet=False):
+            if answered:
+                return
+            answered.append(True)
+            self.map_calls.discard(cid)
+            if quiet:
+                self.log.error(f"place_on_earth from app {sock.request.remote_ip}: no answer from the map manager")
+                return
+            res = (pb.CommandResult(command_id=cid, outcome=pb.COMMAND_OUTCOME_ACCEPTED) if why is None else
+                   pb.CommandResult(command_id=cid, outcome=pb.COMMAND_OUTCOME_REJECTED, reject_reason=why))
+            self.log.info(f"place_on_earth from app {sock.request.remote_ip}: "
+                          + ("accepted" if why is None else pb.RejectReason.Name(why)))
+            if cid:
+                self.remember(res)
+            sock.send(command_result=res)
+
+        ml = self.node.maps
+        f = self.found_pose()
+        if self.core.route == "running" or self.core.following:
+            answer(pb.REJECT_REASON_NOT_IN_THIS_STATE)
+        elif ml is None or ml.localizing != DRIVE:
+            answer(pb.REJECT_REASON_NOT_ON_MAP)    # a saved map in use: "I am here" is for that
+        elif not self.drive_in_use():
+            answer(pb.REJECT_REASON_NOT_READY)     # GPS good enough to drive on: GPS decides
+        elif f is None or f[0] != DRIVE:
+            answer(pb.REJECT_REASON_NOT_ON_MAP)
+        elif not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(heading)) or (lat, lon) == (0.0, 0.0):
+            answer(pb.REJECT_REASON_NOT_SUPPORTED)
+        else:
+            self.log.info(f"place on the Earth: {lat:.7f}, {lon:.7f}, facing {heading:.0f} deg "
+                          f"(on the map of this drive at {f[1]:.2f}, {f[2]:.2f})")
+
+            def done(result):
+                if result is None:
+                    answer(None, quiet=True)
+                else:
+                    answer(None if result[0] else pb.REJECT_REASON_NOT_ON_MAP)
+            self.map_calls.add(cid)
+            self.node.place_drive(lat, lon, enu_yaw(heading), f[1], f[2], f[3],
+                                  lambda r: self.loop.call_soon_threadsafe(done, r))
+            self.loop.call_later(MAP_WAIT_S, answer, None, True)
+
+    def keep_last_fix(self):
+        """Where the rover last had GPS good enough to drive on (RoverState.last_fix), written to its
+        file now and then (LAST_FIX_SAVE_S, LAST_FIX_SAVE_M) so it is there after a restart."""
+        fix = self.node.good_fix()
+        if fix is None or self.gps.lost or self.drive_in_use():
+            return
+        self.last_fix = fix
+        now = time.monotonic()
+        moved = self.last_fix_saved is None or distance_m(self.last_fix_saved, fix) >= LAST_FIX_SAVE_M
+        if moved and now - self.last_fix_saved_at >= LAST_FIX_SAVE_S:
+            try:
+                self.last_fixes.save(fix[0], fix[1], 0.0)
+                self.last_fix_saved, self.last_fix_saved_at = fix, now
+            except OSError as e:
+                self.log.warn(f"last fix not kept: {e}")
 
     # ---------------- following (Phase 4) ----------------
     def on_video_frame(self, raw):
@@ -983,6 +1064,11 @@ class Gateway:
         mp = mapping_pb(self.node.mapping) if self.maps_on else None
         if mp is not None:
             st.mapping.CopyFrom(mp)
+        # Where it last had good GPS, else the Cube's kept EKF origin: the photo the app shows when the
+        # operator puts the rover on it (PlaceOnEarth).
+        lf = self.last_fix or (self.origin_saved[:2] if self.origin_saved is not None else None)
+        if lf is not None and pb.CAPABILITY_PLACE_ON_EARTH in self.capabilities:
+            st.last_fix.latitude_deg, st.last_fix.longitude_deg = lf
         return st
 
     # ---------------- GPS lost (Step D3) ----------------
@@ -1253,6 +1339,7 @@ class Gateway:
 
     def tick_state(self):
         self.keep_origin()
+        self.keep_last_fix()
         self.watch_motion()
         checks = self.node.checks
         ds = self.drive_source

@@ -112,6 +112,11 @@ def picture_heading(yaw):
     return (90.0 - math.degrees(yaw)) % 360.0
 
 
+def enu_yaw(heading_deg):
+    """A compass heading (degrees clockwise from north) -> ENU yaw (rad, anticlockwise from east)."""
+    return math.radians(90.0 - heading_deg)
+
+
 def placed_map(msg, name):
     """The MapInfo of a placed map in the list (with its tie), or None."""
     if msg is None:

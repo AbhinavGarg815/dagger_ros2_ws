@@ -1,0 +1,14 @@
+# /maps/place_drive (owner, 2026-12-19): the operator's arrow on the satellite photo ties the map of
+# this drive to the Earth while GPS has not. The rover stands at latitude/longitude facing yaw_enu
+# (rad, anticlockwise from east), and is at (x, y, yaw) on the map (/slam/pose). Good GPS on the
+# way ties it again, quietly.
+float64 latitude
+float64 longitude
+float64 yaw_enu
+float64 x
+float64 y
+float64 yaw
+---
+bool ok
+# Why not, when not ok: "not mapping" (no map of this drive), "bad place".
+string error
