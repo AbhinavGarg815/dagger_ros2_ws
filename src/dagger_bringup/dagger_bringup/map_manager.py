@@ -305,9 +305,9 @@ class MapManager(Node):
 
     def on_place_drive(self, req, res):
         """The operator's arrow on the satellite photo (owner, 2026-12-19): the map of this drive tied to
-        the Earth from where the rover stands, while GPS has not tied it. Kept like a tie carried over a
-        restart (carried_fit): good GPS on the way ties it again (Tie.fit wins), quietly, and a restart
-        carries it on."""
+        the Earth from where the rover stands, with no GPS good enough to drive on -- as often as the
+        operator sets it (2026-12-21). Kept like a tie carried over a restart (carried_fit): good GPS
+        after it ties it again (Tie.fit wins), quietly, and a restart carries it on."""
         if not self.drive_on:
             res.ok, res.error = False, "not mapping"
             return res
@@ -318,8 +318,13 @@ class MapManager(Node):
             return res
         self.carried_fit = place_fit(req.latitude, req.longitude, req.yaw_enu, (req.x, req.y, req.yaw),
                                      HAND_TIE_RMS_M)
+        # Set again whenever the operator wants (owner, 2026-12-21): the latest arrow wins, also over a GPS
+        # tie from earlier in the drive (it may have drifted indoors); good GPS from here on ties it again.
+        dropped = self.tie is not None and self.tie.fit() is not None
+        self.tie = Tie()
         self.get_logger().info(f"the map of this drive: placed by the operator at {req.latitude:.7f}, "
-                               f"{req.longitude:.7f}, facing {(90.0 - math.degrees(req.yaw_enu)) % 360.0:.0f} deg")
+                               f"{req.longitude:.7f}, facing {(90.0 - math.degrees(req.yaw_enu)) % 360.0:.0f} deg"
+                               + (" (the GPS tie from before dropped)" if dropped else ""))
         if self.drive_grid is not None and self.drive_info is not None:
             fit = self.tie.fit() if self.tie is not None else None
             self.drive_info = self.info_of(DRIVE, self.drive_grid, self.drive_info.picture, fit or self.carried_fit)
