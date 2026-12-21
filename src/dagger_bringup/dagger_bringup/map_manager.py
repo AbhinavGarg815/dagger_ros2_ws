@@ -81,7 +81,7 @@ from dagger_msgs.msg import MapInfo, MapList, MappingStatus
 from dagger_msgs.srv import MapName, PlaceDrive
 
 from .launches import Launches
-from .map_store import PICTURES, MapStore, grid_to_pgm, picture_from_array, save_grid
+from .map_store import PICTURES, MapStore, autosave_due, grid_to_pgm, picture_from_array, save_grid
 from .map_tie import Tie, carry_fit, geo_yaml, place_fit, to_latlon
 from .odom_watch import OdomWatch
 
@@ -108,6 +108,23 @@ class MapManager(Node):
         # The map of this drive: OFF until its CPU cost is measured on the Jetson.
         self.declare_parameter("drive_map", False)
         self.drive_enabled = bool(self.get_parameter("drive_map").value)
+        # Every map kept (owner, 2026-12-21): the map of this drive is saved by itself, under its own
+        # name ("Drive 21 Dec 11h40"), soon after it starts, then every drive_autosave_s while it grows,
+        # and once more before a saved map shown or a new map ends it. 0: never by itself.
+        self.declare_parameter("drive_autosave_s", 300.0)
+        self.declare_parameter("drive_autosave_first_s", 30.0)
+        self.autosave_s = float(self.get_parameter("drive_autosave_s").value)
+        self.autosave_first_s = float(self.get_parameter("drive_autosave_first_s").value)
+        self.drive_name = ""           # the name the map of this drive is kept under
+        self.drive_started_t = 0.0     # monotonic s it started
+        self.drive_tried_t = None      # ... it was last tried to keep (None: never)
+        self.drive_saved_version = None  # its picture version then; None: not kept yet
+        self.auto_saving = False       # the save running is the map of this drive's own
+        self.auto_version = 0          # the picture version that save is of
+        self.auto_of = ""              # ... and the map of this drive it is (its name)
+        self.after_drive_save = None   # what waits for a save of the map of this drive to end
+        self.drive_sig = None          # what its last /slam/map held (size, origin, cells' hash)
+        self.drive_changes = 0         # how often that changed: "grown" (SLAM redraws every 5 s regardless)
         self.drive_on = False          # its shadow mapping runs
         self.drive_subs = []
         self.drive_info = None         # MapInfo of it, once SLAM has drawn something
@@ -160,6 +177,7 @@ class MapManager(Node):
         self.publish_status()
         self.create_timer(float(self.get_parameter("rescan_s").value), self.rescan)
         self.create_timer(0.5, self.after_save)
+        self.create_timer(5.0, self.autosave_tick)
         self.create_subscription(Odometry, self.get_parameter("odom_topic").value, self.on_odom,
                                  qos_profile_sensor_data)
         self.create_timer(0.5, self.watch_odom)
@@ -196,6 +214,8 @@ class MapManager(Node):
         shown = self.store.shown()
         m = self.store.maps.get(shown)
         held = self.odom.lost or time.monotonic() < self.slam_hold_until
+        if self.saving_drive and self.drive_on and not held:
+            return False                       # the map of this drive is being kept: it ends after
         wanted = shown if (m is not None and not self.mapping_on and not held) else ""
         drive = self.drive_enabled and not self.mapping_on and not wanted and not held
         changed = False
@@ -254,6 +274,9 @@ class MapManager(Node):
             self.carry = None                  # not after an odometry restart: nothing to carry
         self.carry_ok = False
         self.drive_on, self.drive_info, self.version = True, None, 0
+        self.drive_name = self.store.auto_name()
+        self.drive_started_t, self.drive_tried_t, self.drive_saved_version = time.monotonic(), None, None
+        self.drive_sig, self.drive_changes = None, 0
         self.tie = Tie()
         self.launches.map(True)
         self.drive_subs = [
@@ -319,6 +342,9 @@ class MapManager(Node):
         picture_from_array(grid_to_pgm(g), path)
         self.remove_pictures(DRIVE, keep=os.path.basename(path))
         self.drive_grid = g
+        sig = (g.info.width, g.info.height, g.info.origin.position.x, g.info.origin.position.y, hash(bytes(g.data)))
+        if sig != self.drive_sig:
+            self.drive_sig, self.drive_changes = sig, self.drive_changes + 1
         fit = self.tie.fit() if self.tie is not None else None
         # GPS on the way ties it; until then, the tie carried over a restart (if any)
         self.drive_info = self.info_of(DRIVE, g, path, fit or self.carried_fit)
@@ -346,9 +372,41 @@ class MapManager(Node):
         res.error = "" if res.ok else "unknown map"
         if res.ok:
             self.get_logger().info(f"shown under missions: '{req.name}'")
-            self.update_localization()
-            self.publish()
+            self.end_drive_then(self.switch_now)    # the map of this drive is kept first
         return res
+
+    def switch_now(self):
+        if self.update_localization():
+            self.publish()
+
+    # ---------------- every map kept (owner, 2026-12-21) ----------------
+    def autosave_tick(self):
+        """Every 5 s: keep the map of this drive when it is due (map_store.autosave_due)."""
+        if not self.drive_on or self.drive_grid is None or self.saving:
+            return
+        if autosave_due(time.monotonic(), self.drive_started_t, self.drive_tried_t, self.drive_changes,
+                        self.drive_saved_version, self.autosave_first_s, self.autosave_s):
+            self.autosave()
+
+    def autosave(self, then=None):
+        """Save the map of this drive under its own name (its files written again as it grows);
+        `then` once that is done, saved or not. SLAM goes on meanwhile (update_localization waits)."""
+        self.saving, self.saving_drive, self.auto_saving = True, True, True
+        self.after_drive_save, self.auto_version, self.auto_of = then, self.drive_changes, self.drive_name
+        grid, fit = self.drive_grid, self.tie.fit() if self.tie is not None else None
+        threading.Thread(target=self.save_worker, args=(self.drive_name, grid, fit), daemon=True).start()
+
+    def end_drive_then(self, action):
+        """A planned end of the map of this drive -- a saved map shown, a new map: keep it first
+        (when it grew since it was last kept), then `action`. Not kept: `action` all the same."""
+        if self.saving_drive:                   # a save of it is under way: after that one
+            self.after_drive_save = action
+        elif (self.drive_on and self.drive_grid is not None and not self.saving
+              and (self.drive_saved_version is None or self.drive_changes > self.drive_saved_version)):
+            self.get_logger().info(f"the map of this drive is kept as '{self.drive_name}' before it ends")
+            self.autosave(then=action)
+        else:
+            action()
 
     def on_delete(self, req, res):
         res.ok = self.store.delete(req.name)
@@ -361,7 +419,8 @@ class MapManager(Node):
 
     # ---------------- making a map (C2) ----------------
     def publish_status(self):
-        st = MappingStatus(active=self.mapping_on, saving=self.saving,
+        # saving: the map being made; the map of this drive kept by itself is not that
+        st = MappingStatus(active=self.mapping_on, saving=self.saving and not self.saving_drive,
                            suggested_name=self.store.suggested_name())
         if self.live is not None:
             st.live = self.live
@@ -372,6 +431,14 @@ class MapManager(Node):
             res.success, res.message = False, "already mapping"
             return res
         self.mapping_on = True
+        self.publish_status()
+        self.end_drive_then(self.start_mapping_now)   # the map of this drive is kept first
+        res.success, res.message = True, ""
+        return res
+
+    def start_mapping_now(self):
+        if not self.mapping_on:
+            return                             # discarded meanwhile
         self.update_localization()             # one slam_toolbox at a time: localization / the drive's map off first
         self.launches.map(True)
         self.publish()
@@ -386,8 +453,6 @@ class MapManager(Node):
             self.create_subscription(GPSRAW, "/mavros/gpsstatus/gps1/raw", self.on_raw, qos_profile_sensor_data),
         ]
         self.publish_status()
-        res.success, res.message = True, ""
-        return res
 
     def on_raw(self, m):
         self.raw = (time.monotonic(), m.fix_type, m.h_acc / 1000.0 if m.h_acc > 0 else None)
@@ -525,8 +590,19 @@ class MapManager(Node):
         self.saving = False
         if self.saving_drive:                  # the map of this drive: listed, and it goes on
             self.saving_drive = False
+            if self.auto_saving:               # kept by itself (every map kept, owner 2026-12-21)
+                self.auto_saving = False
+                if self.auto_of == self.drive_name:    # not a new map of this drive meanwhile
+                    self.drive_tried_t = time.monotonic()
+                    if ok:
+                        self.drive_saved_version = self.auto_version
+                if ok:
+                    self.get_logger().info(f"the map of this drive kept as '{self.auto_of}'")
             self.store.scan()
             self.publish()
+            then, self.after_drive_save = self.after_drive_save, None
+            if then is not None:
+                then()                         # a saved map shown, or a new map, now
             return
         if ok:
             self.stop_mapping()

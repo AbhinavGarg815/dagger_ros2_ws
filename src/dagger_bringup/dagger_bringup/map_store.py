@@ -15,6 +15,7 @@ The folder is the operator's, outside git (default ~/dagger_maps): the maps in
 src/dagger_bringup/maps are the engineer's and are never touched from here.
 """
 import os
+import time
 
 import numpy as np
 import yaml
@@ -171,6 +172,15 @@ class MapStore:
     def name_taken(self, name):
         return name in self.maps or any(os.path.exists(self.path(name, s)) for s in SUFFIXES)
 
+    def auto_name(self, t=None):
+        """The name the map of a drive is kept under by itself (owner, 2026-12-21: every map kept):
+        when the drive began, "Drive 21 Dec 11h40" -- " 2", " 3" ... when taken."""
+        base = time.strftime("Drive %d %b %Hh%M", time.localtime(t))
+        name, n = base, 2
+        while self.name_taken(name):
+            name, n = f"{base} {n}", n + 1
+        return name
+
     def suggested_name(self):
         n = len(self.maps) + 1
         while self.name_taken(f"Map {n}"):
@@ -213,3 +223,16 @@ class MapStore:
             self.show("")
         del self.maps[name]
         return True
+
+
+def autosave_due(now, started, last_try, version, saved_version, first_after_s, period_s):
+    """Is the map of this drive kept now (owner, 2026-12-21: every map, even standing still)? Once
+    soon after its first picture (first_after_s from when it started), then every period_s while it
+    has grown (version: how often its content changed). A try that failed waits period_s too. last_try: when the last
+    save was tried (None: never); period_s <= 0: never. Monotonic seconds."""
+    if period_s <= 0 or version <= 0:
+        return False
+    waited = last_try is None or now - last_try >= period_s
+    if saved_version is None:
+        return now - started >= first_after_s and waited
+    return version > saved_version and waited
