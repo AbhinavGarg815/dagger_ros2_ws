@@ -352,6 +352,31 @@ def test_a_place_not_seen_yet_is_driven_to_straight_and_a_seen_one_the_seen_way(
     assert path[-1] == (5.0, 0.0) and len(path) >= 2, "seen: back round the corner it came by"
 
 
+def test_a_drive_ends_at_the_first_point_with_a_way_to_face():
+    """Owner, 2026-12-23: Nav2 turns only at a goal's end -- the window stops at such a point."""
+    from dagger_gateway.routes import cut_at_heading
+    yaws = [None, None, 1.0, None, 0.5]
+    assert cut_at_heading(0, 5, yaws) == 3, "points 1-3: stops at the third, turns there"
+    assert cut_at_heading(3, 5, yaws) == 5, "then on to the last"
+    assert cut_at_heading(2, 4, yaws) == 3, "a window starting at such a point is that point alone"
+    assert cut_at_heading(0, 5, None) == 5, "no ways to face: as before"
+
+
+def test_a_route_keeps_the_way_to_face_at_each_point():
+    from dagger_gateway.routes import Route
+    r = Route("r-1", "Facing", [(26.748, 75.855), (26.749, 75.855), (26.749, 75.856)], 1,
+              headings=[90.0, 0.0, None])
+    back = Route.from_json(r.to_json())
+    assert back.headings == [90.0, 0.0, None], "kept through the file"
+    w = r.summary().waypoints
+    assert w[0].heading_deg == 90.0 and w[1].HasField("heading_deg") and w[1].heading_deg == 0.0, \
+        "north (0) is sent as 0, not as none"
+    assert not w[2].HasField("heading_deg"), "a point with none: none sent"
+    plain = Route.from_json(Route("r-2", "Old", [(26.748, 75.855)], 1).to_json())
+    assert plain.headings is None and not plain.summary().waypoints[0].HasField("heading_deg"), \
+        "a route from before: no ways to face"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

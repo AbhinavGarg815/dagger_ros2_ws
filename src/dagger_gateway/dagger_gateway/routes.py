@@ -329,22 +329,32 @@ class Route:
     placed (Step D2) there is no lat/lon: `pic`, the points in metres on the map's
     picture, is what the app draws, and `points` is empty."""
 
-    def __init__(self, rid, name, points, created_ms, map_name="", xy=None, pic=None):
+    def __init__(self, rid, name, points, created_ms, map_name="", xy=None, pic=None, headings=None):
         self.id, self.name, self.points, self.created_ms = rid, name, list(points), created_ms
         self.map_name, self.xy = map_name, [tuple(p) for p in xy] if xy else None
         self.pic = [tuple(p) for p in pic] if pic else None
+        # The way to face at each point (owner, 2026-12-23): degrees clockwise from north -- on a map
+        # that is not placed, from its picture's up -- or None: no turn there. None: none at all.
+        self.headings = list(headings) if headings and any(h is not None for h in headings) else None
+
+    def heading(self, i):
+        return self.headings[i] if self.headings and i < len(self.headings) else None
 
     def summary(self):
         if self.pic:
             r = pb.RouteSummary(id=self.id, name=self.name, created_at_ms=self.created_ms,
                                 length_m=round(path_length(self.pic, math.dist), 2), map_name=self.map_name)
-            for x, y in self.pic:
-                r.waypoints.add(map_x_m=x, map_y_m=y)
+            for i, (x, y) in enumerate(self.pic):
+                w = r.waypoints.add(map_x_m=x, map_y_m=y)
+                if self.heading(i) is not None:
+                    w.heading_deg = self.heading(i)
             return r
         r = pb.RouteSummary(id=self.id, name=self.name, length_m=round(path_length(self.points), 2),
                             created_at_ms=self.created_ms, map_name=self.map_name)
-        for lat, lon in self.points:
-            r.waypoints.add(latitude_deg=lat, longitude_deg=lon)
+        for i, (lat, lon) in enumerate(self.points):
+            w = r.waypoints.add(latitude_deg=lat, longitude_deg=lon)
+            if self.heading(i) is not None:
+                w.heading_deg = self.heading(i)
         return r
 
     def to_json(self):
@@ -354,12 +364,14 @@ class Route:
             d["map"], d["xy"] = self.map_name, [[x, y] for x, y in self.xy]
         if self.pic:
             d["pic"] = [[x, y] for x, y in self.pic]
+        if self.headings:
+            d["headings"] = self.headings
         return d
 
     @staticmethod
     def from_json(d):
         return Route(d["id"], d["name"], [tuple(p) for p in d["points"]], int(d["created_ms"]),
-                     d.get("map", ""), d.get("xy"), d.get("pic"))
+                     d.get("map", ""), d.get("xy"), d.get("pic"), d.get("headings"))
 
 
 class RouteStore:
@@ -394,8 +406,8 @@ class RouteStore:
             n += 1
         return f"Route {n}"
 
-    def save(self, name, points, map_name="", xy=None, pic=None):
-        r = Route(f"r-{uuid.uuid4().hex[:8]}", name, points, wall_ms(), map_name, xy, pic)
+    def save(self, name, points, map_name="", xy=None, pic=None, headings=None):
+        r = Route(f"r-{uuid.uuid4().hex[:8]}", name, points, wall_ms(), map_name, xy, pic, headings)
         path = os.path.join(self.folder, r.id + ".json")
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -491,6 +503,16 @@ def _turn_deg(a, b, c):
 # rover) is aimed at in steps (owner, 2026-10-23): a 24 m leg on Map 5 was refused, "Goal
 # Coordinates were outside map bounds", and the mission paused with "can't find a way".
 STONE_BACK_M = 3.0
+
+
+def cut_at_heading(start, end, yaws):
+    """End a window at the first point in points[start:end] with a way to face (owner, 2026-12-23):
+    Nav2 turns only at a goal's end, so the rover stops there, turns, and the next window goes on."""
+    if yaws:
+        for i in range(start, end):
+            if i < len(yaws) and yaws[i] is not None:
+                return i + 1
+    return end
 
 
 def stepping_stones(here, goal, reach_m, back_m=STONE_BACK_M):

@@ -94,6 +94,7 @@ class Gateway:
                              + ((pb.CAPABILITY_MAKE_MAP,) if self.maps_on and g("make_maps_enabled") else ())
                              + ((pb.CAPABILITY_GO_TO_PLACE,) if self.routes_on else ())
                              + ((pb.CAPABILITY_DRIVE_MAP,) if self.maps_on and g("drive_map_enabled") else ())
+                             + ((pb.CAPABILITY_POINT_HEADING,) if self.routes_on else ())
                              + ((pb.CAPABILITY_PLACE_ON_EARTH,)
                                 if self.routes_on and self.maps_on and g("drive_map_enabled") else ())
                              + ((pb.CAPABILITY_BASE_STATION,) if g("base_enabled") else ()))
@@ -101,6 +102,9 @@ class Gateway:
         # The map of this drive (owner, 2026-11-17): the map in use while GPS is not good enough
         self.drive_on = self.maps_on and bool(g("drive_map_enabled"))
         self.drive_was_in_use = False
+        # Go to a place's way to face, for drawing it (owner, 2026-12-23): ("enu", compass deg) for a
+        # GPS place, ("map", yaw rad on the map) for a place on a map; None: none.
+        self.place_face = None
         self.first_odom = None                     # where odometry was at start: home at the first move
         node.on_base_sites = lambda: loop.call_soon_threadsafe(self.broadcast_base_sites)
         self.map_calls = set()                     # ShowMap / DeleteMap ids being answered
@@ -368,8 +372,20 @@ class Gateway:
         self.node.release_estop()
         self.node.ensure_guided()
         self.core.route_started(route.id, pts, total)
-        self.route_exec.start(pts, 0, route.xy)
+        self.route_exec.start(pts, 0, route.xy, yaws=self.route_yaws(route))
         return None
+
+    def route_yaws(self, route):
+        """The way to face at each point of a saved route (owner, 2026-12-23) as a yaw in the frame it is
+        driven in: ENU for a GPS route; the map's own for a map mission -- its picture's up is the map's
+        +y, and a placed map's lat/lon headings are turned by its tie. None: no turns."""
+        if not route.headings:
+            return None
+        rot = 0.0
+        if route.map_name and not route.pic:
+            m = placed_map(self.node.maps, route.map_name)
+            rot = m.geo[2] if m is not None else 0.0
+        return [None if h is None else enu_yaw(h) - rot for h in route.headings]
 
     def on_go_to_place(self, cmd):
         """Go to a place (owner, 2026-11-17): one place on the Earth with GPS, or a spot on the map
@@ -380,11 +396,14 @@ class Gateway:
         if why:
             return why
         f = self.found_pose()
+        # The way to face there (CAPABILITY_POINT_HEADING): compass degrees -- on a map's picture, from its up.
+        face = cmd.heading_deg if cmd.HasField("heading_deg") and math.isfinite(cmd.heading_deg) else None
         if cmd.on_map:
             m = map_info(self.node.maps, cmd.map_name)
             if m is None or f is None or f[0] != cmd.map_name:
                 return pb.REJECT_REASON_NOT_ON_MAP
-            return self.go_on_map(m, f, from_picture(m, cmd.map_x_m, cmd.map_y_m))
+            return self.go_on_map(m, f, from_picture(m, cmd.map_x_m, cmd.map_y_m),
+                                  None if face is None else enu_yaw(face))
         at = (cmd.at.latitude_deg, cmd.at.longitude_deg)
         if not (math.isfinite(at[0]) and math.isfinite(at[1])) or at == (0.0, 0.0):
             return pb.REJECT_REASON_NOT_SUPPORTED
@@ -396,7 +415,7 @@ class Gateway:
             on = place_on_map(self.node.maps, f, *at)
             if on is None:
                 return pb.REJECT_REASON_NOT_READY
-            return self.go_on_map(on[0], f, on[1])
+            return self.go_on_map(on[0], f, on[1], None if face is None else enu_yaw(face) - on[0].geo[2])
         if not self.node.armed():
             return pb.REJECT_REASON_NOT_ARMED
         if self.route_exec.precheck([at]):
@@ -407,10 +426,11 @@ class Gateway:
         self.node.release_estop()
         self.node.ensure_guided()
         self.core.route_started("", [at], total, place=True)
-        self.route_exec.start([at], 0)
+        self.place_face = None if face is None else ("enu", face)
+        self.route_exec.start([at], 0, yaws=None if face is None else [enu_yaw(face)])
         return None
 
-    def go_on_map(self, m, f, target):
+    def go_on_map(self, m, f, target, yaw=None):
         """Go to a place on the map in use (m, found f), driven as a map mission: a place seen, the way
         through what was seen (way_to); a place not seen yet (owner, 2026-12-19: no NOT_SEEN), straight,
         Nav2 planning it from the live scan and again as the rover sees more (way_to_place)."""
@@ -427,7 +447,8 @@ class Gateway:
         self.node.release_estop()
         self.node.ensure_guided()
         self.core.route_started("", pts, total, place=True)
-        self.route_exec.start(pts, 0, xy=pts)
+        self.place_face = None if yaw is None else ("map", yaw)
+        self.route_exec.start(pts, 0, xy=pts, yaws=None if yaw is None else [None] * (len(pts) - 1) + [yaw])
         return None
 
     def on_set_here_on_map(self, cmd):
@@ -661,7 +682,7 @@ class Gateway:
             if self.route_exec.mode == "gps":
                 if self.lost_snap is None:
                     return pb.REJECT_REASON_NOT_READY
-                self.route_exec.to_odom(ll_to_odom(self.core.route_points, self.lost_snap))
+                self.route_exec.to_odom(ll_to_odom(self.core.route_points, self.lost_snap), rot=self.lost_snap[2][2])
                 self.log.warn("GPS lost: carrying on, on odometry")
             self.lidar_m, self.core.gps_ask_lidar_m = 0.0, None
             if self.cube_source != 2:
@@ -742,7 +763,10 @@ class Gateway:
         name = cmd.name.strip() or self.store.suggested_name()
         if self.store.name_taken(name):
             return pb.REJECT_REASON_NAME_TAKEN
-        route = self.store.save(name, points, cmd.map_name, xy, pic)
+        # The way to face at each point (owner, 2026-12-23), as sent: compass degrees, on a picture from its up.
+        headings = [w.heading_deg if w.HasField("heading_deg") and math.isfinite(w.heading_deg) else None
+                    for w in cmd.waypoints]
+        route = self.store.save(name, points, cmd.map_name, xy, pic, headings)
         self.log.info(f"mission saved: '{route.name}' ({len(cmd.waypoints)} waypoints) as {route.id}"
                       + (f" on map '{cmd.map_name}'" if cmd.map_name else ""))
         self.broadcast_routes()
@@ -1010,6 +1034,12 @@ class Gateway:
                     elif m is not None:
                         px, py = to_picture(m, x, y)
                         st.route.waypoints.add(map_x_m=round(px, 3), map_y_m=round(py, 3))
+                pf = self.place_face
+                if core.going_to and pf is not None and pf[0] == "map" and m is not None and st.route.waypoints:
+                    # the way to face at the place, drawn on it: compass on a placed map, else the picture's
+                    placed = m.placed and len(m.geo) == 5
+                    st.route.waypoints[-1].heading_deg = round(
+                        (90.0 - math.degrees(pf[1] + m.geo[2])) % 360.0 if placed else picture_heading(pf[1]), 1)
         elif core.route is not None and core.route_points:
             frac, left = progress(core.route_points, core.target, here, core.route_total_m)
             st.route.route_id = core.route_id
@@ -1022,6 +1052,9 @@ class Gateway:
             if core.going_home or core.going_to:   # not in the route list
                 for lat, lon in core.route_points[:200]:
                     st.route.waypoints.add(latitude_deg=lat, longitude_deg=lon)
+                pf = self.place_face
+                if core.going_to and pf is not None and pf[0] == "enu" and st.route.waypoints:
+                    st.route.waypoints[-1].heading_deg = round(pf[1] % 360.0, 1)
         if st.HasField("route") and core.route == "running":
             self.fill_plan(st.route)
         fs = follow_status(*self.node.latest_tracks())

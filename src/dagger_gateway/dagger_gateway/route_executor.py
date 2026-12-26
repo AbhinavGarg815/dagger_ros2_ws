@@ -33,7 +33,7 @@ from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateThroughPoses
 from rclpy.action import ActionClient
 
-from .routes import apply, ll_to_en, map_to_odom, stepping_stones, window
+from .routes import apply, cut_at_heading, ll_to_en, map_to_odom, stepping_stones, window
 
 
 def odom_tree():
@@ -67,17 +67,23 @@ class RouteExecutor:
         self.points, self.index, self.batch = [], 0, (0, 0)
         self.xy = None                     # a map mission's points on its map, else None
         self.odom = None                   # the points in odom (GPS lost, Step D3), else None
+        # The way to face at each point (owner, 2026-12-23): a yaw (rad) in the route's own frame --
+        # ENU for a GPS route, the map's for a map mission -- or None: no turn there.
+        self.yaws = None
+        self.odom_rot = 0.0                # ENU -> odom, once driven on odometry (GPS lost)
         self.handle, self.gen = None, 0
         # Aiming at a step on a long leg (stepping_stones), not at a route point: reaching it passes
         # no point, and the next window goes out from there.
         self.stone = False
 
     # ---------------- from the loop ----------------
-    def start(self, points, index=0, xy=None, odom=None):
+    def start(self, points, index=0, xy=None, odom=None, yaws=None, odom_rot=0.0):
         with self.lock:
             self.points, self.index = list(points), index
             self.xy = list(xy) if xy else None
             self.odom = list(odom) if odom else None
+            self.yaws = list(yaws) if yaws and any(y is not None for y in yaws) else None
+            self.odom_rot = odom_rot
         self._send_window()
 
     @property
@@ -85,10 +91,12 @@ class RouteExecutor:
         """'map' (a map mission), 'odom' (driven on odometry, GPS lost) or 'gps'."""
         return "map" if self.xy else "odom" if self.odom else "gps"
 
-    def to_odom(self, odom):
-        """From now on drive the same points, given in odom (GPS lost); the place is kept."""
+    def to_odom(self, odom, rot=0.0):
+        """From now on drive the same points, given in odom (GPS lost); the place is kept. rot:
+        ENU -> odom, for the ways to face."""
         with self.lock:
             self.odom = list(odom)
+            self.odom_rot = rot
 
     def resume(self):
         self._send_window()
@@ -105,7 +113,7 @@ class RouteExecutor:
     def cancel(self):
         self.pause()
         with self.lock:
-            self.points, self.index, self.xy, self.odom = [], 0, None, None
+            self.points, self.index, self.xy, self.odom, self.yaws = [], 0, None, None, None
 
     def precheck(self, points, xy=None):
         """Before a route starts: the first waypoint (1-based) in the first window that
@@ -114,7 +122,7 @@ class RouteExecutor:
         w = self._window_poses(points, 0, xy, self.odom)
         if w is None:
             return 0
-        s, _, goals, _, frame = w
+        s, _, goals, _, frame, _ = w
         for k, (x, y) in enumerate(goals):
             if self.node.costmap_fix(x, y, frame)[0] == "blocked":
                 return s + k + 1
@@ -122,15 +130,16 @@ class RouteExecutor:
 
     # ---------------- Nav2 ----------------
     def _window_poses(self, points, index, xy=None, odom=None):
-        """(s, e, [(x, y) goals], here, frame) for the next window, or None with no position.
+        """(s, e, [(x, y) goals], here, frame, rot) for the next window, or None with no position.
         GPS routes: goals in `map` (the GPS map frame). Map missions (xy), and any route
-        driven on odometry (odom): in `odom`."""
+        driven on odometry (odom): in `odom`. rot: from the route's own frame to `frame`, for
+        the ways to face (self.yaws)."""
         if odom:
             now = self.node.odom_now()
             if now is None:
                 return None
             s, e = window(odom, index, now[:2], self.window_m, dist=math.dist)
-            return s, e, list(odom[s:e]), (now[0], now[1]), "odom"
+            return s, e, list(odom[s:e]), (now[0], now[1]), "odom", self.odom_rot
         if xy:
             pair = self.node.map_pose_and_odom()
             now = self.node.odom_now()
@@ -138,7 +147,7 @@ class RouteExecutor:
                 return None
             t = map_to_odom(*pair)
             s, e = window(xy, index, pair[0][:2], self.window_m, dist=math.dist)
-            return s, e, [apply(t, x, y) for x, y in xy[s:e]], (now[0], now[1]), "odom"
+            return s, e, [apply(t, x, y) for x, y in xy[s:e]], (now[0], now[1]), "odom", t[2]
         fix = self.node.fresh("/mavros/global_position/global", 2.0)
         local = self.node.fresh("/mavros/local_position/odom", 1.0)
         if fix is None or local is None or not (math.isfinite(fix.latitude) and math.isfinite(fix.longitude)):
@@ -150,7 +159,7 @@ class RouteExecutor:
         for lat, lon in points[s:e]:
             de, dn = ll_to_en(lat, lon, here[0], here[1])
             xy.append((lx + de, ly + dn))
-        return s, e, xy, (lx, ly), "map"
+        return s, e, xy, (lx, ly), "map", 0.0
 
     def _map_mode_gps(self):
         return "gps_map_odom" in set(self.node.get_node_names())
@@ -168,7 +177,9 @@ class RouteExecutor:
             w = self._window_poses(self.points, self.index, self.xy, self.odom)
             stones = None
             if w is not None:
-                s, e, xy, prev, frame = w
+                s, e, xy, prev, frame, rot = w
+                e2 = cut_at_heading(s, e, self.yaws)        # stop at a point with a way to face
+                xy, e = xy[:e2 - s], e2
                 stones = stepping_stones(prev, xy[0], self.window_m)
                 if stones is not None:
                     e = s                      # no route point in this drive
@@ -211,7 +222,12 @@ class RouteExecutor:
                 continue
             if verdict == "moved":
                 self.node.get_logger().info(f"route: point {s + k + 1} moved {math.hypot(x2 - x, y2 - y):.2f} m clear")
-            poses.append(self._pose(x2, y2, math.atan2(y2 - prev[1], x2 - prev[0]), frame))
+            yaw = math.atan2(y2 - prev[1], x2 - prev[0])
+            face = self.yaws[s + k] if self.yaws and s + k < len(self.yaws) else None
+            if face is not None:
+                yaw = face + rot                       # arrived, it turns to face this way
+                self.node.get_logger().info(f"route: point {s + k + 1} faces a given way: turns there")
+            poses.append(self._pose(x2, y2, yaw, frame))
             prev = (x2, y2)
         if not poses:
             self.post(self.on_failed, "aborted")
