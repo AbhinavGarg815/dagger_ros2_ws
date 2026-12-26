@@ -355,6 +355,16 @@ def test_go_to_a_place_arrives_with_its_own_reason():
     assert not core.going_to, "STOP ends it"
 
 
+def test_who_drives_in_words_an_operator_understands():
+    """Owner, 2026-12-23: MANUAL on the sticks, AUTO driving itself, HOLD held still; else nothing."""
+    from dagger_gateway.rover_state import drive_mode
+    assert drive_mode("MANUAL") == pb.DRIVE_MODE_MANUAL and drive_mode("ACRO") == pb.DRIVE_MODE_MANUAL
+    assert drive_mode("GUIDED") == pb.DRIVE_MODE_AUTO and drive_mode("AUTO") == pb.DRIVE_MODE_AUTO
+    assert drive_mode("RTL") == pb.DRIVE_MODE_AUTO and drive_mode("SMART_RTL") == pb.DRIVE_MODE_AUTO
+    assert drive_mode("HOLD") == pb.DRIVE_MODE_HOLD and drive_mode("LOITER") == pb.DRIVE_MODE_HOLD
+    assert drive_mode("INITIALISING") == pb.DRIVE_MODE_UNSPECIFIED, "starting up: nothing shown"
+    assert drive_mode(None) == pb.DRIVE_MODE_UNSPECIFIED, "autopilot not heard: nothing shown"
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

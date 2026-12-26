@@ -35,6 +35,23 @@ import time
 
 from . import api_pb2 as pb
 
+
+# Who drives, as the operator reads it beside the state word (owner, 2026-12-23: the autopilot's mode in
+# words an operator understands): ArduPilot Rover's modes, grouped.
+DRIVE_MODES = {
+    "MANUAL": pb.DRIVE_MODE_MANUAL, "ACRO": pb.DRIVE_MODE_MANUAL, "STEERING": pb.DRIVE_MODE_MANUAL,
+    "GUIDED": pb.DRIVE_MODE_AUTO, "AUTO": pb.DRIVE_MODE_AUTO, "RTL": pb.DRIVE_MODE_AUTO,
+    "SMART_RTL": pb.DRIVE_MODE_AUTO, "FOLLOW": pb.DRIVE_MODE_AUTO, "DOCK": pb.DRIVE_MODE_AUTO,
+    "CIRCLE": pb.DRIVE_MODE_AUTO,
+    "HOLD": pb.DRIVE_MODE_HOLD, "LOITER": pb.DRIVE_MODE_HOLD,
+}
+
+
+def drive_mode(fcu_mode):
+    """The autopilot's mode (MAVROS State.mode) -> pb.DriveMode; UNSPECIFIED when not heard or not one
+    of these (INITIALISING, a mode this table does not know)."""
+    return DRIVE_MODES.get((fcu_mode or "").upper(), pb.DRIVE_MODE_UNSPECIFIED)
+
 ALL_JOBS = (pb.JOB_RUN_ROUTE, pb.JOB_GO_TO_PLACE, pb.JOB_FOLLOW, pb.JOB_COME_HOME,
             pb.JOB_RECORD_ROUTE, pb.JOB_MAKE_MAP,     # making a map needs the LiDAR, not GPS
             pb.JOB_RUN_MAP_MISSION)                   # a map mission: on the map, not GPS (D2)

@@ -411,6 +411,8 @@ class RosIO(Node):
         ok = lambda cid: checks.get(cid, (None,))[0] == pb.CHECK_STATUS_PASS  # noqa: E731
         state = self.fresh("/mavros/state", 3.0)
         st.armed = bool(state and state.armed)
+        from .rover_state import drive_mode
+        st.drive_mode = drive_mode(state.mode if state is not None else None)   # who drives (owner, 2026-12-23)
 
         fix, raw = self.fresh("/mavros/global_position/global"), self.fresh("/mavros/gpsstatus/gps1/raw")
         if fix is not None and raw is not None and raw.fix_type >= 2 \
